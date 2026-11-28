@@ -1,0 +1,30 @@
+-- Execute in the central Argus Supabase SQL editor, once.
+create extension if not exists pgcrypto with schema extensions;
+create table public.admins(user_id uuid primary key references auth.users(id) on delete cascade);
+create table public.clients(id uuid primary key default gen_random_uuid(),name text not null,email text not null,slug text unique not null check(slug ~ '^[a-z0-9-]+$'),product text not null,monthly numeric(12,2) not null check(monthly>=0),due_day int not null check(due_day between 1 and 28),status text not null default 'active' check(status in ('active','suspended')),color text not null default '#c4a07a',logo_url text not null default '',site_url text not null default '',version text not null default '1.0.0',created_at timestamptz not null default now());
+create table public.license_keys(client_id uuid primary key references public.clients(id) on delete cascade,token_hash text not null);
+create table public.payments(id uuid primary key default gen_random_uuid(),client_id uuid not null references public.clients(id),amount numeric(12,2) not null check(amount>=0),reference text not null check(reference ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'),paid_at timestamptz not null default now(),unique(client_id,reference));
+create table public.audit_events(id uuid primary key default gen_random_uuid(),client_id uuid not null references public.clients(id),action text not null,actor uuid references auth.users(id),created_at timestamptz not null default now());
+create function public.is_admin() returns boolean language sql stable security definer set search_path='' as $$ select exists(select 1 from public.admins where user_id=auth.uid()) $$;
+alter table public.admins enable row level security;
+alter table public.clients enable row level security;
+alter table public.license_keys enable row level security;
+alter table public.payments enable row level security;
+alter table public.audit_events enable row level security;
+create policy client_read on public.clients for select to authenticated using(public.is_admin());
+create policy client_insert on public.clients for insert to authenticated with check(public.is_admin());
+create policy client_update on public.clients for update to authenticated using(public.is_admin()) with check(public.is_admin());
+create policy payment_read on public.payments for select to authenticated using(public.is_admin());
+create policy payment_insert on public.payments for insert to authenticated with check(public.is_admin());
+create policy audit_read on public.audit_events for select to authenticated using(public.is_admin());
+revoke all on public.admins,public.license_keys,public.clients,public.payments,public.audit_events from anon,authenticated;
+grant select on public.clients,public.payments,public.audit_events to authenticated;
+grant insert(name,email,slug,product,monthly,due_day,color,logo_url,site_url,version),update(name,email,slug,product,monthly,due_day,color,logo_url,site_url,version) on public.clients to authenticated;
+grant insert(client_id,amount,reference) on public.payments to authenticated;
+create function public.set_license_status(p_client uuid,p_status text) returns void language plpgsql security definer set search_path='' as $$ begin if not public.is_admin() then raise exception 'Acesso negado'; end if; update public.clients set status=p_status where id=p_client; if not found then raise exception 'Cliente inexistente'; end if; insert into public.audit_events(client_id,action,actor) values(p_client,p_status,auth.uid()); end $$;
+create function public.rotate_license(p_client uuid) returns text language plpgsql security definer set search_path='' as $$ declare token text:=encode(extensions.gen_random_bytes(32),'hex'); begin if not public.is_admin() then raise exception 'Acesso negado'; end if; insert into public.license_keys(client_id,token_hash) values(p_client,encode(extensions.digest(token,'sha256'),'hex')) on conflict(client_id) do update set token_hash=excluded.token_hash; insert into public.audit_events(client_id,action,actor) values(p_client,'rotate',auth.uid()); return token; end $$;
+revoke execute on function public.is_admin(),public.set_license_status(uuid,text),public.rotate_license(uuid) from public,anon;
+grant execute on function public.is_admin(),public.set_license_status(uuid,text),public.rotate_license(uuid) to authenticated;
+grant select on public.clients,public.license_keys to service_role;
+-- After creating your admin user under Authentication > Users, execute separately:
+-- insert into public.admins(user_id) select id from auth.users where email='SEU_EMAIL';
