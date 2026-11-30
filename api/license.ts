@@ -24,8 +24,13 @@ export default async function handler(
     });
   }
 
-  const supabaseUrl = process.env.SUPABASE_URL;
-  const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const supabaseUrl =
+    process.env.SUPABASE_URL?.trim();
+
+  const supabaseKey =
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+
+  // Verificação das variáveis de ambiente
 
   if (!supabaseUrl || !supabaseKey) {
     console.error("SUPABASE_ENV_MISSING", {
@@ -38,28 +43,115 @@ export default async function handler(
     });
   }
 
+  // Diagnóstico seguro das credenciais
+
+  try {
+    const hostname = new URL(supabaseUrl).hostname;
+    const projectRef = hostname.split(".")[0];
+
+    console.log("SUPABASE_URL_HOST:", hostname);
+
+    if (supabaseKey.startsWith("sb_secret_")) {
+
+      console.log("SUPABASE_KEY_TYPE: SECRET_KEY");
+
+    } else if (
+      supabaseKey.startsWith("sb_publishable_")
+    ) {
+
+      console.error("SUPABASE_KEY_TYPE: PUBLISHABLE_KEY");
+
+      return send(503, {
+        error: "SUPABASE_WRONG_KEY_TYPE",
+      });
+
+    } else {
+
+      const parts = supabaseKey.split(".");
+
+      if (parts.length !== 3) {
+        console.error("SUPABASE_INVALID_KEY_FORMAT");
+
+        return send(503, {
+          error: "SUPABASE_INVALID_KEY_FORMAT",
+        });
+      }
+
+      const payload = JSON.parse(
+        Buffer.from(
+          parts[1],
+          "base64url"
+        ).toString("utf8")
+      );
+
+      console.log("SUPABASE_ROLE:", payload.role);
+      console.log("SUPABASE_PROJECT:", payload.ref);
+
+      if (payload.role !== "service_role") {
+
+        console.error("SUPABASE_WRONG_ROLE");
+
+        return send(503, {
+          error: "SUPABASE_WRONG_ROLE",
+        });
+
+      }
+
+      if (
+        hostname.endsWith(".supabase.co") &&
+        payload.ref &&
+        payload.ref !== projectRef
+      ) {
+
+        console.error("SUPABASE_PROJECT_MISMATCH");
+
+        return send(503, {
+          error: "SUPABASE_PROJECT_MISMATCH",
+        });
+
+      }
+    }
+
+  } catch {
+
+    console.error("SUPABASE_KEY_DIAGNOSTIC_ERROR");
+
+    return send(503, {
+      error: "SUPABASE_KEY_DIAGNOSTIC_ERROR",
+    });
+
+  }
+
+  // Identificação do cliente
+
   const id = new URL(
     req.url ?? "/",
     "http://localhost"
   ).searchParams.get("client_id");
 
-  const token = req.headers.authorization?.replace(
-    /^Bearer /,
-    ""
-  );
+  const token = req.headers.authorization
+    ?.replace(/^Bearer\s+/i, "")
+    .trim();
 
   if (
     !id ||
-    !/^[0-9a-f-]{36}$/i.test(id) ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ||
     !token ||
     !/^[0-9a-f]{64}$/.test(token)
   ) {
+
+    console.warn("LICENSE_INVALID_CREDENTIALS");
+
     return send(401, {
       error: "unauthorized",
     });
+
   }
 
   try {
+
+    // Conexão administrativa com o Supabase
+
     const db = createClient(
       supabaseUrl,
       supabaseKey,
@@ -67,9 +159,12 @@ export default async function handler(
         auth: {
           persistSession: false,
           autoRefreshToken: false,
+          detectSessionInUrl: false,
         },
       }
     );
+
+    // Consultar a licença
 
     const key = await db
       .from("license_keys")
@@ -78,6 +173,7 @@ export default async function handler(
       .maybeSingle();
 
     if (key.error) {
+
       console.error(
         "LICENSE_DATABASE_ERROR",
         key.error.code,
@@ -87,13 +183,20 @@ export default async function handler(
       return send(503, {
         error: "LICENSE_DATABASE_ERROR",
       });
+
     }
 
     if (!key.data) {
+
+      console.warn("LICENSE_NOT_FOUND");
+
       return send(401, {
         error: "unauthorized",
       });
+
     }
+
+    // Validar a chave de licenciamento
 
     const hash = createHash("sha256")
       .update(token)
@@ -108,10 +211,16 @@ export default async function handler(
       hash.length !== storedHash.length ||
       !timingSafeEqual(hash, storedHash)
     ) {
+
+      console.warn("LICENSE_HASH_MISMATCH");
+
       return send(401, {
         error: "unauthorized",
       });
+
     }
+
+    // Consultar o status do cliente
 
     const client = await db
       .from("clients")
@@ -120,6 +229,7 @@ export default async function handler(
       .single();
 
     if (client.error) {
+
       console.error(
         "CLIENT_DATABASE_ERROR",
         client.error.code,
@@ -129,23 +239,36 @@ export default async function handler(
       return send(503, {
         error: "CLIENT_DATABASE_ERROR",
       });
+
     }
 
+    const active = client.data.status === "active";
+
+    console.log("LICENSE_VALIDATION_SUCCESS", {
+      active,
+      status: client.data.status,
+    });
+
+    // Retornar autorização ao sistema do cliente
+
     return send(200, {
-      active: client.data.status === "active",
+      active,
+      status: active ? "active" : "suspended",
       version: client.data.version,
     });
 
   } catch (error) {
+
     console.error(
       "LICENSE_API_ERROR",
       error instanceof Error
-        ? error.message
+        ? error.name
         : "Unknown error"
     );
 
     return send(503, {
       error: "LICENSE_API_ERROR",
     });
+
   }
 }
