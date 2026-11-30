@@ -14,7 +14,6 @@ export default function Licenses({
   reload,
   notify,
 }: Props) {
-
   const [licenses, setLicenses] = useState<
     Record<string, boolean>
   >({});
@@ -32,7 +31,20 @@ export default function Licenses({
 
   const [newKey, setNewKey] = useState("");
 
+  const [syncingId, setSyncingId] =
+    useState<string | null>(null);
+
+  const [syncStatus, setSyncStatus] = useState<
+    Record<string, "success" | "error">
+  >({});
+
   const operation = useRef(false);
+
+  // Identificar clientes com integração de banco
+
+  function hasBankIntegration(client: Client) {
+    return client.slug === "alicias-makeup";
+  }
 
   // Verificar licenças existentes
 
@@ -78,6 +90,43 @@ export default function Licenses({
     };
   }, [clients]);
 
+  // Solicitar sincronização do banco
+
+  async function requestSync(
+    client: Client,
+    accessToken: string,
+    expectedActive: boolean
+  ) {
+    const response = await fetch(
+      `/api/sync-client?client_id=${encodeURIComponent(
+        client.id
+      )}`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+        },
+        cache: "no-store",
+        signal: AbortSignal.timeout(25000),
+      }
+    );
+
+    const result = await response.json();
+
+    if (
+      !response.ok ||
+      result.synchronized !== true ||
+      typeof result.active !== "boolean" ||
+      result.active !== expectedActive
+    ) {
+      throw new Error(
+        result.error || "SYNC_FAILED"
+      );
+    }
+
+    return result;
+  }
+
   // Suspender ou liberar cliente
 
   async function action(client: Client) {
@@ -101,7 +150,26 @@ export default function Licenses({
     operation.current = true;
     setBusy(true);
 
+    let centralUpdated = false;
+
     try {
+      // Verificar sessão administrativa
+
+      const { data, error: sessionError } =
+        await db.auth.getSession();
+
+      const accessToken =
+        data.session?.access_token;
+
+      if (sessionError || !accessToken) {
+        notify(
+          "Sessão expirada. Faça login novamente."
+        );
+        return;
+      }
+
+      // Atualizar licença central
+
       const result = await db.rpc(
         "set_license_status",
         {
@@ -115,25 +183,136 @@ export default function Licenses({
         return;
       }
 
+      centralUpdated = true;
+
+      // Clientes sem integração do banco
+
+      if (!hasBankIntegration(client)) {
+        await reload();
+
+        notify(
+          status === "active"
+            ? "Licença central liberada."
+            : "Licença central suspensa."
+        );
+
+        return;
+      }
+
+      // Sincronizar banco do cliente
+
+      setSyncingId(client.id);
+
+      try {
+        await requestSync(
+          client,
+          accessToken,
+          status === "active"
+        );
+
+        setSyncStatus((previous) => ({
+          ...previous,
+          [client.id]: "success",
+        }));
+
+        notify(
+          status === "active"
+            ? "Licença liberada e banco sincronizado."
+            : "Licença suspensa e banco sincronizado."
+        );
+
+      } catch {
+        setSyncStatus((previous) => ({
+          ...previous,
+          [client.id]: "error",
+        }));
+
+        notify(
+          "A licença central foi alterada, mas a sincronização do banco falhou. Utilize o botão Sincronizar banco."
+        );
+      }
+
+      await reload();
+
+    } catch {
+      notify(
+        centralUpdated
+          ? "A licença central foi alterada. Atualize o painel e confira a sincronização."
+          : "Não foi possível concluir a operação."
+      );
+    } finally {
+      operation.current = false;
+      setBusy(false);
+      setSyncingId(null);
+    }
+  }
+
+  // Sincronização manual do banco
+
+  async function syncClient(client: Client) {
+    if (
+      operation.current ||
+      !hasBankIntegration(client)
+    ) {
+      return;
+    }
+
+    operation.current = true;
+    setBusy(true);
+    setSyncingId(client.id);
+
+    try {
+      const { data, error } =
+        await db.auth.getSession();
+
+      const accessToken =
+        data.session?.access_token;
+
+      if (error || !accessToken) {
+        notify(
+          "Sessão expirada. Faça login novamente."
+        );
+        return;
+      }
+
+      const result = await requestSync(
+        client,
+        accessToken,
+        client.status === "active"
+      );
+
+      setSyncStatus((previous) => ({
+        ...previous,
+        [client.id]: "success",
+      }));
+
       await reload();
 
       notify(
-        status === "active"
-          ? "Sistema liberado com sucesso."
-          : "Sistema suspenso com sucesso."
+        result.active
+          ? "Banco sincronizado. Licença ativa."
+          : "Banco sincronizado. Licença suspensa."
       );
 
-    } catch {
+    } catch (error) {
+      setSyncStatus((previous) => ({
+        ...previous,
+        [client.id]: "error",
+      }));
 
       notify(
-        "Não foi possível alterar a licença."
+        "Falha na sincronização: " +
+        (
+          error instanceof Error
+            ? error.message
+            : "Erro desconhecido"
+        )
       );
 
     } finally {
-
       operation.current = false;
       setBusy(false);
-
+      setSyncingId(null);
     }
   }
 
@@ -180,7 +359,7 @@ export default function Licenses({
     !busy &&
     !newKey;
 
-  // Gerar ou renovar chave com proteção no backend
+  // Gerar ou renovar chave
 
   async function generateKey() {
     if (
@@ -195,7 +374,6 @@ export default function Licenses({
     setBusy(true);
 
     try {
-
       const result = await db.rpc(
         "rotate_license",
         {
@@ -235,16 +413,12 @@ export default function Licenses({
       );
 
     } catch {
-
       notify(
         "Não foi possível gerar a chave."
       );
-
     } finally {
-
       operation.current = false;
       setBusy(false);
-
     }
   }
 
@@ -252,7 +426,6 @@ export default function Licenses({
 
   async function copyKey() {
     try {
-
       await navigator.clipboard.writeText(
         newKey
       );
@@ -260,18 +433,14 @@ export default function Licenses({
       notify(
         "Chave copiada com sucesso."
       );
-
     } catch {
-
       notify(
         "Selecione e copie a chave manualmente."
       );
-
     }
   }
 
   return (
-
     <div className="grid gap-4">
 
       {/* Lista de clientes */}
@@ -317,6 +486,42 @@ export default function Licenses({
 
             </div>
 
+            {/* Status da sincronização */}
+
+            {hasBankIntegration(client) && (
+
+              <div className="mt-2 text-xs">
+
+                {syncingId === client.id ? (
+
+                  <span className="font-medium text-blue-600">
+                    ● Sincronizando banco...
+                  </span>
+
+                ) : syncStatus[client.id] === "success" ? (
+
+                  <span className="font-medium text-emerald-700">
+                    ● Última sincronização concluída
+                  </span>
+
+                ) : syncStatus[client.id] === "error" ? (
+
+                  <span className="font-medium text-red-600">
+                    ● Falha na sincronização
+                  </span>
+
+                ) : (
+
+                  <span className="font-medium text-slate-500">
+                    ● Integração de banco configurada
+                  </span>
+
+                )}
+
+              </div>
+
+            )}
+
           </div>
 
           {/* Status da licença */}
@@ -347,6 +552,51 @@ export default function Licenses({
               ? "Renovar chave"
               : "Gerar chave"}
           </button>
+
+          {/* Sincronizar banco */}
+
+          {hasBankIntegration(client) && (
+
+            <button
+              type="button"
+              className="secondary"
+              disabled={
+                busy || selected !== null
+              }
+              onClick={() => syncClient(client)}
+            >
+
+              <span className="inline-flex items-center justify-center gap-2">
+
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className={
+                    syncingId === client.id
+                      ? "animate-spin"
+                      : ""
+                  }
+                >
+                  <path d="M20 11a8 8 0 1 0-2.34 5.66L21 13" />
+                  <path d="M21 20v-7h-7" />
+                </svg>
+
+                {syncingId === client.id
+                  ? "Sincronizando..."
+                  : "Sincronizar banco"}
+
+              </span>
+
+            </button>
+
+          )}
 
           {/* Suspender ou liberar */}
 
@@ -412,13 +662,10 @@ export default function Licenses({
                     strokeWidth="1.6"
                     strokeLinecap="round"
                     strokeLinejoin="round"
-                    aria-hidden="true"
                   >
-
                     <path d="M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11z" />
                     <path d="M12 8v4" />
                     <path d="M12 16h.01" />
-
                   </svg>
 
                 </div>
@@ -429,11 +676,9 @@ export default function Licenses({
                   id="license-title"
                   className="text-xl font-bold text-slate-800"
                 >
-
                   {isRenewal
                     ? "Renovar chave de licenciamento"
                     : "Gerar chave de licenciamento"}
-
                 </h2>
 
                 <p className="mt-2 text-sm text-slate-500">
@@ -582,17 +827,15 @@ export default function Licenses({
                   Cliente: {selected.name}
                 </p>
 
-                {/* Aviso sobre armazenamento */}
+                {/* Aviso de armazenamento */}
 
                 <div className="my-5 rounded-xl border border-amber-200 bg-amber-50 p-4">
 
                   <p className="text-sm text-amber-800">
-
                     Copie e guarde esta chave agora.
                     Ela não será exibida novamente.
-                    Não compartilhe a chave com pessoas
-                    não autorizadas.
-
+                    Não compartilhe a chave com
+                    pessoas não autorizadas.
                   </p>
 
                 </div>
@@ -604,9 +847,7 @@ export default function Licenses({
                 </label>
 
                 <div className="mb-5 mt-2 break-all rounded-xl border border-slate-200 bg-slate-50 p-4 font-mono text-sm text-slate-700">
-
                   {selected.id}
-
                 </div>
 
                 {/* Nova chave */}
@@ -616,9 +857,7 @@ export default function Licenses({
                 </label>
 
                 <div className="mt-2 select-all break-all rounded-xl border border-slate-200 bg-slate-50 p-4 font-mono text-sm text-slate-700">
-
                   {newKey}
-
                 </div>
 
                 {/* Copiar chave */}
@@ -648,17 +887,13 @@ export default function Licenses({
                   type="button"
                   className="secondary w-full"
                   onClick={() => {
-
                     if (
                       window.confirm(
                         "Você já copiou e guardou a nova chave em segurança?"
                       )
                     ) {
-
                       closeConfirmation();
-
                     }
-
                   }}
                 >
                   Concluir
@@ -675,6 +910,5 @@ export default function Licenses({
       )}
 
     </div>
-
   );
 }
