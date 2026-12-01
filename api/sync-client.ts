@@ -1,6 +1,6 @@
-
 import process from "node:process";
 import { createClient } from "@supabase/supabase-js";
+
 import type {
   IncomingMessage,
   ServerResponse,
@@ -18,7 +18,7 @@ export default async function handler(
     return res.end(JSON.stringify(body));
   };
 
-  // Aceitar somente requisições POST
+  // 01. VALIDAR METODO
 
   if (req.method !== "POST") {
     return send(405, {
@@ -26,7 +26,7 @@ export default async function handler(
     });
   }
 
-  // Variáveis de ambiente do Argus Control
+  // 02. VARIAVEIS DE AMBIENTE
 
   const supabaseUrl =
     process.env.SUPABASE_URL?.trim();
@@ -35,14 +35,12 @@ export default async function handler(
     process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
 
   if (!supabaseUrl || !supabaseKey) {
-    console.error("SERVER_NOT_CONFIGURED");
-
     return send(503, {
       error: "SERVER_NOT_CONFIGURED",
     });
   }
 
-  // Verificar token de autenticação
+  // 03. VALIDAR TOKEN
 
   const accessToken = req.headers.authorization
     ?.replace(/^Bearer\s+/i, "")
@@ -56,7 +54,7 @@ export default async function handler(
 
   try {
 
-    // Conectar ao Supabase do Argus Control
+    // 04. CONECTAR AO ARGUS CONTROL
 
     const db = createClient(
       supabaseUrl,
@@ -70,7 +68,7 @@ export default async function handler(
       }
     );
 
-    // Validar usuário autenticado
+    // 05. VALIDAR USUARIO
 
     const {
       data: authData,
@@ -78,14 +76,12 @@ export default async function handler(
     } = await db.auth.getUser(accessToken);
 
     if (authError || !authData.user) {
-      console.error("INVALID_SESSION");
-
       return send(401, {
         error: "INVALID_SESSION",
       });
     }
 
-    // Verificar permissão administrativa
+    // 06. VALIDAR ADMINISTRADOR
 
     const admin = await db
       .from("admins")
@@ -94,25 +90,18 @@ export default async function handler(
       .maybeSingle();
 
     if (admin.error) {
-      console.error("ADMIN_LOOKUP_ERROR", {
-        code: admin.error.code,
-        message: admin.error.message,
-      });
-
       return send(503, {
         error: "ADMIN_LOOKUP_ERROR",
       });
     }
 
     if (!admin.data) {
-      console.error("ACCESS_DENIED");
-
       return send(403, {
         error: "ACCESS_DENIED",
       });
     }
 
-    // Identificar cliente
+    // 07. IDENTIFICAR CLIENTE
 
     const url = new URL(
       req.url ?? "/",
@@ -133,7 +122,7 @@ export default async function handler(
       });
     }
 
-    // Consultar cliente no banco central
+    // 08. CONSULTAR CLIENTE
 
     const client = await db
       .from("clients")
@@ -142,11 +131,6 @@ export default async function handler(
       .maybeSingle();
 
     if (client.error) {
-      console.error("CLIENT_LOOKUP_ERROR", {
-        code: client.error.code,
-        message: client.error.message,
-      });
-
       return send(503, {
         error: "CLIENT_LOOKUP_ERROR",
       });
@@ -158,70 +142,159 @@ export default async function handler(
       });
     }
 
-    // Configuração dos clientes integrados
+    // 09. BUSCAR INTEGRACAO UNIVERSAL
 
-    const integrations: Record<
-      string,
-      {
-        url: string;
-        secret: string;
-      }
-    > = {
-      "alicias-makeup": {
-        url: "https://alicias.vercel.app",
+    const integration = await db
+      .from("client_integrations")
+      .select("id,sync_url,sync_secret,enabled")
+      .eq("client_id", clientId)
+      .maybeSingle();
 
-        secret:
-          process.env.ALICIAS_SYNC_SECRET?.trim() ||
-          "",
-      },
-    };
-
-    const integration =
-      integrations[client.data.slug];
-
-    if (!integration || !integration.secret) {
+    if (integration.error) {
       console.error(
-        "CLIENT_SYNC_NOT_CONFIGURED",
-        client.data.slug
+        "INTEGRATION_LOOKUP_ERROR",
+        integration.error.code
       );
 
+      return send(503, {
+        error: "INTEGRATION_LOOKUP_ERROR",
+      });
+    }
+
+    let integrationUrl = "";
+    let integrationSecret = "";
+    let integrationId: string | null = null;
+
+    // CONFIGURACAO DINAMICA
+
+    if (integration.data) {
+
+      if (!integration.data.enabled) {
+        return send(403, {
+          error: "INTEGRATION_DISABLED",
+        });
+      }
+
+      integrationUrl =
+        integration.data.sync_url.trim();
+
+      integrationSecret =
+        integration.data.sync_secret.trim();
+
+      integrationId = integration.data.id;
+
+    } else if (
+      client.data.slug === "alicias-makeup"
+    ) {
+
+      // COMPATIBILIDADE TEMPORARIA
+      // Preserva a integracao existente.
+
+      integrationUrl =
+        "https://alicias.vercel.app";
+
+      integrationSecret =
+        process.env.ALICIAS_SYNC_SECRET?.trim() ||
+        "";
+
+    }
+
+    if (!integrationUrl || !integrationSecret) {
       return send(503, {
         error: "CLIENT_SYNC_NOT_CONFIGURED",
       });
     }
 
-    // Validar formato da chave secreta
+    // 10. VALIDAR CHAVE SECRETA
 
     if (
       !/^[a-f0-9]{64}$/i.test(
-        integration.secret
+        integrationSecret
       )
     ) {
-      console.error("INVALID_SYNC_SECRET_FORMAT");
-
       return send(503, {
         error: "INVALID_SYNC_SECRET_FORMAT",
       });
     }
 
-    // Montar endereço da API do cliente
+    // 11. VALIDAR ENDERECO REMOTO
 
-    const syncUrl = new URL(
-      "/api/sync-license",
-      integration.url
-    );
+    let syncUrl: URL;
+
+    try {
+
+      const target = new URL(integrationUrl);
+
+      const hostname =
+        target.hostname.toLowerCase();
+
+      const validHostname =
+        /^[a-z0-9][a-z0-9-]*\.vercel\.app$/.test(
+          hostname
+        );
+
+      if (
+        target.protocol !== "https:" ||
+        !validHostname ||
+        target.username ||
+        target.password ||
+        target.port ||
+        target.search ||
+        target.hash
+      ) {
+        return send(400, {
+          error: "INVALID_INTEGRATION_URL",
+        });
+      }
+
+      syncUrl = new URL(
+        "/api/sync-license",
+        target.origin
+      );
+
+    } catch {
+      return send(400, {
+        error: "INVALID_INTEGRATION_URL",
+      });
+    }
+
+    // 12. REGISTRAR STATUS DA SINCRONIZACAO
+
+    async function updateSyncStatus(
+      status: "success" | "error",
+      error: string | null = null
+    ) {
+      if (!integrationId) return;
+
+      const result = await db
+        .from("client_integrations")
+        .update({
+          last_sync_at: new Date().toISOString(),
+          last_sync_status: status,
+          last_sync_error: error,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", integrationId);
+
+      if (result.error) {
+        console.error(
+          "SYNC_LOG_UPDATE_ERROR",
+          result.error.code
+        );
+      }
+    }
+
+    // 13. INICIAR SINCRONIZACAO
 
     console.log("CLIENT_SYNC_STARTED", {
       client: client.data.slug,
       expected_status: client.data.status,
-      endpoint: syncUrl.toString(),
     });
-
-    // Solicitar sincronização
 
     let response: Response;
 
     try {
+
       response = await fetch(
         syncUrl,
         {
@@ -229,7 +302,7 @@ export default async function handler(
 
           headers: {
             Authorization:
-              `Bearer ${integration.secret}`,
+              `Bearer ${integrationSecret}`,
 
             "Content-Type":
               "application/json",
@@ -249,23 +322,25 @@ export default async function handler(
       );
 
     } catch (error) {
+
       const reason =
         error instanceof Error
           ? error.name
           : "UNKNOWN_ERROR";
 
-      console.error(
-        "CLIENT_CONNECTION_ERROR",
-        reason
+      await updateSyncStatus(
+        "error",
+        "CLIENT_CONNECTION_ERROR"
       );
 
       return send(502, {
         error: "CLIENT_CONNECTION_ERROR",
         reason,
       });
+
     }
 
-    // Ler resposta da API do cliente
+    // 14. INTERPRETAR RESPOSTA
 
     const raw = await response.text();
 
@@ -277,80 +352,81 @@ export default async function handler(
       result = null;
     }
 
-    console.log("CLIENT_SYNC_HTTP_RESPONSE", {
-      status: response.status,
-      content_type:
-        response.headers.get("content-type"),
-      is_json: result !== null,
-    });
-
-    // Diagnóstico detalhado de falhas
+    // 15. VALIDAR RESPOSTA HTTP
 
     if (!response.ok) {
 
       let reason = "UNKNOWN_ERROR";
 
       if (result === null) {
+
         reason = "NON_JSON_RESPONSE";
 
       } else if (
         typeof result.error === "string" &&
         /^[A-Z0-9_]{1,80}$/.test(result.error)
       ) {
+
         reason = result.error;
+
       }
 
-      console.error("CLIENT_SYNC_FAILED", {
-        client: client.data.slug,
-        status: response.status,
-        reason,
-      });
+      const message =
+        `CLIENT_SYNC_FAILED_${response.status}_${reason}`;
+
+      await updateSyncStatus(
+        "error",
+        message
+      );
 
       return send(502, {
-        error:
-          `CLIENT_SYNC_FAILED_${response.status}_${reason}`,
-
+        error: message,
         http_status: response.status,
-
         reason,
       });
+
     }
 
-    // Validar resposta recebida
+    // 16. VALIDAR RESULTADO DA SINCRONIZACAO
 
     if (
       !result ||
       result.synchronized !== true ||
       typeof result.active !== "boolean"
     ) {
-      console.error("INVALID_SYNC_RESPONSE", {
-        client: client.data.slug,
-        status: response.status,
-      });
+
+      await updateSyncStatus(
+        "error",
+        "INVALID_SYNC_RESPONSE"
+      );
 
       return send(502, {
         error: "INVALID_SYNC_RESPONSE",
       });
+
     }
 
-    // Confirmar status esperado
+    // 17. VERIFICAR STATUS ESPERADO
 
     const expectedActive =
       client.data.status === "active";
 
     if (result.active !== expectedActive) {
 
-      console.error("LICENSE_STATUS_CHANGED", {
-        expected: expectedActive,
-        received: result.active,
-      });
+      await updateSyncStatus(
+        "error",
+        "LICENSE_STATUS_CHANGED"
+      );
 
       return send(409, {
         error: "LICENSE_STATUS_CHANGED",
       });
+
     }
 
-    // Sincronização concluída
+    // 18. REGISTRAR SUCESSO
+
+    await updateSyncStatus("success");
 
     console.log("CLIENT_SYNC_SUCCESS", {
       client: client.data.slug,
@@ -359,11 +435,8 @@ export default async function handler(
 
     return send(200, {
       synchronized: true,
-
       client: client.data.name,
-
       active: result.active,
-
       status: result.active
         ? "active"
         : "suspended",
@@ -381,5 +454,6 @@ export default async function handler(
     return send(503, {
       error: "SYNC_CLIENT_INTERNAL_ERROR",
     });
+
   }
 }
